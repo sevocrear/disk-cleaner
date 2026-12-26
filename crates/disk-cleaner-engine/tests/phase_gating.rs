@@ -209,7 +209,7 @@ esac
 
     let result = with_path_prefix(&bindir, || phase_docker(&cfg));
     let paths: Vec<_> = result.actions.iter().map(|a| a.path.as_str()).collect();
-    assert!(paths.contains(&"container_prune"));
+    assert!(!paths.contains(&"container_prune"));
     // No buildx records reported → nothing older than the threshold.
     assert!(!paths.contains(&"builder_prune"));
     assert!(paths.contains(&"network_prune"));
@@ -280,8 +280,8 @@ esac
     let rmi = result
         .actions
         .iter()
-        .find(|a| a.path == "image_rmi")
-        .unwrap_or_else(|| panic!("no image_rmi; notes={:?}", result.notes));
+        .find(|a| a.path == "image:old:1")
+        .unwrap_or_else(|| panic!("no image action; notes={:?}", result.notes));
     // Only the image unused for 90 days: the pulled one is fresh, the busy one has a container.
     assert_eq!(
         rmi.command.as_ref().unwrap(),
@@ -296,7 +296,66 @@ esac
         .expect("builder_prune");
     assert_eq!(
         prune.command.as_ref().unwrap(),
-        &vec!["docker", "builder", "prune", "-af", "--filter", "until=720h"]
+        &vec!["docker", "buildx", "prune", "-f", "--filter", "until=720h"]
     );
     assert_eq!(prune.bytes, 2 * 1024 * 1024 * 1024, "only the 2-month-old record");
+}
+
+
+#[test]
+fn packages_use_one_command_per_transaction() {
+    use disk_cleaner_engine::action::Action;
+    use disk_cleaner_engine::execute::execute_actions;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bindir = tmp.path().join("bin");
+    fs::create_dir_all(&bindir).unwrap();
+    for bin in ["snap", "flatpak"] {
+        write_exec(
+            &bindir.join(bin),
+            r#"#!/usr/bin/env bash
+printf '%s %s\n' "${0##*/}" "$*" >> "${0%/*}/commands"
+if [[ "${0##*/}" == snap ]]; then
+    echo "Authentication canceled" >&2
+    exit 126
+fi
+"#,
+        );
+    }
+
+    let actions = [
+        Action::new("apps", "snap_remove", "demo", 10, "")
+            .with_command(["snap", "remove", "demo"].map(String::from).to_vec()),
+        Action::new("apps", "snap_remove", "other", 20, "")
+            .with_command(["snap", "remove", "other"].map(String::from).to_vec()),
+        Action::new("apps", "flatpak_uninstall", "a", 0, "").with_command(
+            ["flatpak", "uninstall", "-y", "--system", "app/test.a/x86_64/stable"]
+                .map(String::from).to_vec(),
+        ),
+        Action::new("apps", "flatpak_uninstall", "b", 0, "").with_command(
+            ["flatpak", "uninstall", "-y", "--system", "app/test.b/x86_64/stable"]
+                .map(String::from).to_vec(),
+        ),
+        Action::new("apps", "flatpak_uninstall", "b (user)", 0, "").with_command(
+            ["flatpak", "uninstall", "-y", "--user", "app/test.b/x86_64/stable"]
+                .map(String::from).to_vec(),
+        ),
+    ];
+    let mut cfg = base_cfg(tmp.path());
+    cfg.apply = true;
+    let (log, summary) = with_path_prefix(&bindir, || execute_actions(&actions, &cfg, true));
+
+    let actual = fs::read_to_string(bindir.join("commands")).unwrap();
+    assert_eq!(
+        actual.lines().collect::<Vec<_>>(),
+        [
+            "snap remove demo other",
+            "flatpak uninstall -y --system app/test.a/x86_64/stable app/test.b/x86_64/stable",
+            "flatpak uninstall -y --user app/test.b/x86_64/stable",
+        ]
+    );
+    assert_eq!(log.len(), 5);
+    assert_eq!(summary.files_deleted, 3);
+    assert_eq!(summary.failures, 2);
+    assert!(summary.issues.iter().all(|issue| issue.message.contains("Authentication canceled")));
 }

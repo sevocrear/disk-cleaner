@@ -447,8 +447,10 @@ pub fn default_file_roots(cfg: &Config) -> Vec<PathBuf> {
             PathBuf::from("/tmp"),
             PathBuf::from("/var/tmp"),
             cfg.home.join(".cache"),
-            cfg.home.join(".local/share/Trash"),
         ]);
+    }
+    if scans_root_fs(cfg) && !cfg.exclude_trash_from_scan {
+        roots.push(cfg.home.join(".local/share/Trash"));
     }
     roots.extend(extra_disk_scan_roots(cfg));
     roots.extend(cfg.extra_roots.clone());

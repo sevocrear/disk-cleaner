@@ -39,36 +39,44 @@ pub fn run_command(cmd: &[String], cfg: &Config) -> CmdResult {
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
         },
         Err(e) => CmdResult {
-            status: 124,
+            status: if e.kind() == std::io::ErrorKind::TimedOut { 124 } else { 1 },
             stdout: String::new(),
-            stderr: format!("{e}\n[disk-cleaner] timed out after {}s", timeout.as_secs()),
+            stderr: e.to_string(),
         },
     }
 }
 
-fn run_with_timeout(mut c: Command, timeout: Duration) -> Result<Output, String> {
+fn run_with_timeout(mut c: Command, timeout: Duration) -> std::io::Result<Output> {
     use std::sync::mpsc;
     use std::thread;
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    let program = c.get_program().to_string_lossy().into_owned();
     let child = c
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .spawn()?;
     let pid_hint = child.id();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());
     });
     match rx.recv_timeout(timeout) {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => {
-            // Kill process group best-effort
-            let _ = Command::new("kill")
-                .args(["-9", &pid_hint.to_string()])
-                .status();
-            Err(format!("timeout after {}s", timeout.as_secs()))
+        Ok(output) => output,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other("command waiter stopped")),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(pid_hint as libc::pid_t), libc::SIGKILL);
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("{} timed out after {}s", program, timeout.as_secs()),
+            ))
         }
     }
 }

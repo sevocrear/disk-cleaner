@@ -80,6 +80,9 @@ export type ApplySummary = {
   files_deleted: number;
   bytes_reclaimed: number;
   failures: number;
+  skipped: number;
+  bytes_trashed: number;
+  issues: { id: string; phase: string; path: string; message: string }[];
   by_phase: [string, number][];
 };
 

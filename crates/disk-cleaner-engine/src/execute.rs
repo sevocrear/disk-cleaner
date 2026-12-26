@@ -1,5 +1,5 @@
-use crate::action::{Action, ApplyProgress, ApplyRecord, ApplySummary};
-use crate::cmd::run_command;
+use crate::action::{Action, ApplyIssue, ApplyProgress, ApplyRecord, ApplySummary};
+use crate::cmd::{run_command, CmdResult};
 use crate::config::Config;
 use crate::phases::dupes::keeper_still_identical;
 use crate::safety::DeleteGuard;
@@ -100,15 +100,34 @@ where
                 &notify,
             );
         } else {
+            let start = i;
             let action = &actions[i];
-            let rec = apply_one_record(action, cfg, &safety, use_trash);
-            account_record(&rec, &done, &bytes_reclaimed, &failures);
-            let path = action.path.clone();
-            if let Ok(mut slot) = records[i].lock() {
-                *slot = Some(rec);
-            }
-            notify(&path);
             i += 1;
+            let mut batch = Vec::new();
+            if let Some(prefix) = package_command_prefix(action) {
+                while i < actions.len()
+                    && actions[i].kind == action.kind
+                    && package_command_prefix(&actions[i]) == Some(prefix)
+                {
+                    i += 1;
+                }
+                if i - start > 1 {
+                    let mut command = prefix.to_vec();
+                    command.extend(actions[start..i].iter().filter_map(|a| a.command.as_ref()?.last().cloned()));
+                    let output = run_command(&command, cfg);
+                    batch.extend(actions[start..i].iter().map(|a| command_record(a, &output)));
+                }
+            }
+            if batch.is_empty() {
+                batch.push(apply_one_record(action, cfg, &safety, use_trash));
+            }
+            for (record, slot) in batch.into_iter().zip(&records[start..i]) {
+                account_record(&record, &done, &bytes_reclaimed, &failures);
+                notify(&record.action.path);
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(record);
+                }
+            }
         }
     }
 
@@ -127,7 +146,7 @@ where
         })
         .collect();
 
-    let summary = summarize(&log);
+    let summary = summarize(&log, use_trash);
     (log, summary)
 }
 
@@ -223,17 +242,32 @@ fn account_record(
     }
 }
 
-fn summarize(log: &[ApplyRecord]) -> ApplySummary {
+fn summarize(log: &[ApplyRecord], use_trash: bool) -> ApplySummary {
     let mut summary = ApplySummary::default();
     let mut by_phase: HashMap<String, u64> = HashMap::new();
     for rec in log {
         if rec.applied {
             summary.files_deleted += 1;
+            if use_trash && is_parallel_kind(&rec.action.kind) {
+                summary.bytes_trashed = summary.bytes_trashed.saturating_add(rec.action.bytes);
+            }
             let bytes = rec.reclaimed_bytes.unwrap_or(rec.action.bytes);
             summary.bytes_reclaimed = summary.bytes_reclaimed.saturating_add(bytes);
             *by_phase.entry(rec.action.phase.clone()).or_default() += bytes;
-        } else if rec.error.is_some() {
-            summary.failures += 1;
+        } else {
+            let message = if let Some(error) = &rec.error {
+                summary.failures += 1;
+                error.clone()
+            } else {
+                summary.skipped += 1;
+                "No eligible items were removed. Scan again to refresh the estimate.".into()
+            };
+            summary.issues.push(ApplyIssue {
+                id: rec.action.id.clone(),
+                phase: rec.action.phase.clone(),
+                path: rec.action.path.clone(),
+                message,
+            });
         }
     }
     summary.by_phase = by_phase.into_iter().collect();
@@ -314,6 +348,73 @@ fn apply_one_record(
     }
 }
 
+/// A package transaction can share one authentication request for its targets.
+fn package_command_prefix(action: &Action) -> Option<&[String]> {
+    let (target, prefix) = action.command.as_ref()?.split_last()?;
+    match action.kind.as_str() {
+        "snap_remove" if target == &action.path
+            && (prefix == ["snap", "remove"]
+                || prefix == ["/usr/bin/pkexec", "--disable-internal-agent", "/usr/bin/snap", "remove"]) =>
+        {
+            Some(prefix)
+        }
+        "flatpak_uninstall" if target.starts_with("app/")
+            && matches!(prefix, [bin, op, yes, scope]
+                if bin == "flatpak" && op == "uninstall" && yes == "-y"
+                    && (matches!(scope.as_str(), "--system" | "--user") || scope.starts_with("--installation="))) =>
+        {
+            Some(prefix)
+        }
+        _ => None,
+    }
+}
+
+fn command_record(action: &Action, output: &CmdResult) -> ApplyRecord {
+    let combined = format!("{}\n{}", output.stdout, output.stderr);
+    let reported = parse_reclaimed_bytes(&combined);
+    let mut record = ApplyRecord {
+        action: action.clone(),
+        applied: output.status == 0,
+        error: None,
+        // Per-package savings are unknown even after a successful transaction.
+        reclaimed_bytes: Some(if matches!(action.kind.as_str(), "snap_remove" | "flatpak_uninstall") {
+            0
+        } else {
+            reported.unwrap_or(0)
+        }),
+        stdout: Some(tail(&output.stdout)),
+        stderr: Some(tail(&output.stderr)),
+    };
+    if output.status != 0 {
+        let detail = if output.stderr.trim().is_empty() {
+            output.stdout.trim()
+        } else {
+            output.stderr.trim()
+        };
+        record.error = Some(if detail.is_empty() {
+            format!("exit {}", output.status)
+        } else {
+            format!("exit {}: {}", output.status, tail(detail))
+        });
+    } else if action.kind == "docker_cmd"
+        && reported == Some(0)
+        && matches!(action.path.as_str(), "builder_prune" | "container_prune" | "volume_prune")
+    {
+        // Prune exits successfully even when there is nothing to remove.
+        record.applied = output.stdout.lines().any(|line| {
+            let line = line.trim();
+            line.starts_with("Deleted ")
+                || line.split_whitespace().nth(1).is_some_and(|field| matches!(field, "true" | "false"))
+        });
+    }
+    record
+}
+
+fn tail(output: &str) -> String {
+    let start = output.char_indices().rev().nth(1999).map_or(0, |(i, _)| i);
+    output[start..].to_string()
+}
+
 fn apply_one(action: &Action, cfg: &Config, use_trash: bool) -> Result<ApplyRecord, String> {
     let mut rec = ApplyRecord {
         action: action.clone(),
@@ -344,7 +445,7 @@ fn apply_one(action: &Action, cfg: &Config, use_trash: bool) -> Result<ApplyReco
                         .map_err(|e| e.to_string())?;
                 }
                 rec.applied = true;
-                rec.reclaimed_bytes = Some(action.bytes);
+                rec.reclaimed_bytes = Some(if use_trash { 0 } else { action.bytes });
             }
         }
         "delete_tree" => {
@@ -356,7 +457,7 @@ fn apply_one(action: &Action, cfg: &Config, use_trash: bool) -> Result<ApplyReco
                     std::fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
                 }
                 rec.applied = true;
-                rec.reclaimed_bytes = Some(action.bytes);
+                rec.reclaimed_bytes = Some(if use_trash { 0 } else { action.bytes });
             }
         }
         "rmdir_if_empty" => {
@@ -371,46 +472,8 @@ fn apply_one(action: &Action, cfg: &Config, use_trash: bool) -> Result<ApplyReco
             }
         }
         "docker_cmd" | "cache_cmd" | "snap_remove" | "flatpak_uninstall" => {
-            if let Some(ref cmd) = action.command {
-                let cp = run_command(cmd, cfg);
-                rec.applied = cp.status == 0;
-                rec.stdout = Some(
-                    cp.stdout
-                        .chars()
-                        .rev()
-                        .take(2000)
-                        .collect::<String>()
-                        .chars()
-                        .rev()
-                        .collect(),
-                );
-                rec.stderr = Some(
-                    cp.stderr
-                        .chars()
-                        .rev()
-                        .take(2000)
-                        .collect::<String>()
-                        .chars()
-                        .rev()
-                        .collect(),
-                );
-                let combined = format!("{}\n{}", cp.stdout, cp.stderr);
-                rec.reclaimed_bytes = parse_reclaimed_bytes(&combined);
-                if rec.reclaimed_bytes.is_none() && rec.applied && action.bytes > 0 {
-                    if action.path == "image_rmi" || action.path == "builder_prune" {
-                        if action.path == "image_rmi" || cp.stdout.contains("Total:") {
-                            rec.reclaimed_bytes = Some(action.bytes);
-                        }
-                    }
-                }
-                if cp.status != 0 {
-                    rec.error = Some(if cp.status == 124 {
-                        format!("timeout after {}s", cfg.cmd_timeout_sec)
-                    } else {
-                        format!("exit {}", cp.status)
-                    });
-                }
-            }
+            let cmd = action.command.as_ref().ok_or("missing cleanup command")?;
+            return Ok(command_record(action, &run_command(cmd, cfg)));
         }
         "report" => {
             rec.applied = true;
@@ -435,6 +498,34 @@ mod tests {
         cfg.home = home;
         cfg.gui_use_trash = false;
         cfg
+    }
+
+    #[test]
+    fn cleanup_distinguishes_trash_skipped_prune_and_command_error() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("old-cache");
+        fs::write(&file, b"abc").unwrap();
+        let actions = [
+            Action::new("caches", "delete_file", file.to_string_lossy(), 3, ""),
+            Action::new("docker", "docker_cmd", "builder_prune", 1024, "").with_command(vec![
+                "sh".into(), "-c".into(), "printf 'Total:\t0B\n'".into(),
+            ]),
+            Action::new("apps", "snap_remove", "demo", 1024, "").with_command(vec![
+                "sh".into(), "-c".into(), "echo 'Access denied' >&2; exit 1".into(),
+            ]),
+        ];
+        let cfg = apply_cfg(dir.path().to_path_buf());
+        let (log, summary) = execute_actions(&actions, &cfg, true);
+        assert_eq!(summary.files_deleted, 1);
+        assert_eq!(summary.bytes_trashed, 3);
+        assert_eq!(summary.bytes_reclaimed, 0);
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.failures, 1);
+        assert_eq!(summary.issues[1].message, "exit 1: Access denied");
+        assert!(log[0].applied);
+        let items = crate::trash::list_trash(&cfg.home);
+        assert_eq!(items.len(), 1);
+        assert!(move_to_trash(&cfg.home, Path::new(&items[0].trash_path)).is_err());
     }
 
     #[test]

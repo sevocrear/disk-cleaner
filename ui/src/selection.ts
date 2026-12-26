@@ -22,9 +22,9 @@ export function isCommandAction(a: Action): boolean {
   return COMMAND_KINDS.has(a.kind) || Boolean(a.command?.length);
 }
 
-/** Default-selected: sized work, plus tiny network prune when listed. */
+/** Commands may be actionable even when their size is unknown. */
 export function isDefaultSelected(a: Action): boolean {
-  return a.bytes > 0 || a.path === "network_prune";
+  return a.bytes > 0 || isCommandAction(a);
 }
 
 export function actionable(actions: Action[]): Action[] {
@@ -125,9 +125,9 @@ export function pruneItemSelection(sel: ItemSelection, allowedIds: Set<string>):
   return changed ? { ids, includeAll: false, excluded: sel.excluded } : sel;
 }
 
-export function cleanButtonLabel(_actions: Action[], useTrash: boolean, busy: boolean): string {
+export function cleanButtonLabel(actions: Action[], useTrash: boolean, busy: boolean): string {
   if (busy) return "Cleaning…";
-  return useTrash ? "Move to Trash" : "Clean";
+  return useTrash && !actions.some(isCommandAction) ? "Move to Trash" : "Clean";
 }
 
 export function canClean(selectedCount: number, busy: boolean, scanning: boolean): boolean {

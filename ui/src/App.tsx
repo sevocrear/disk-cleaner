@@ -1,5 +1,7 @@
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   apiApplySelected,
   apiDeleteTrash,
@@ -14,6 +16,7 @@ import {
   formatBytesLocal,
   parseSizeLocal,
 } from "./api";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { DockerPanel } from "./DockerPanel";
 import { OverviewPanel } from "./OverviewPanel";
 import { SelectionBar } from "./SelectionBar";
@@ -48,10 +51,10 @@ const NAV: { id: Panel; label: string }[] = [
 
 const PHASE_META: Record<string, { title: string; blurb: string; risk: "low" | "med" }> = {
   docker: { title: "Docker", blurb: "Stopped containers, unused images, build cache", risk: "med" },
-  caches: { title: "Caches", blurb: "Old user cache entries and aged trash files", risk: "low" },
+  caches: { title: "Caches", blurb: "Old user cache entries", risk: "low" },
   files: {
     title: "Old files",
-    blurb: "Large unused files in caches, temp, trash, and selected disks",
+    blurb: "Large unused files in caches, temp, and selected disks",
     risk: "low",
   },
   apps: { title: "Unused apps", blurb: "Snap, Flatpak, and AppImage candidates", risk: "med" },
@@ -69,6 +72,8 @@ const PHASE_META: Record<string, { title: string; blurb: string; risk: "low" | "
 
 const REVIEW_ROW_HEIGHT = 72;
 const REVIEW_OVERSCAN = 10;
+
+type FlushSettings = () => Promise<boolean>;
 
 type PhaseStatus = "idle" | "pending" | "running" | "done";
 
@@ -153,7 +158,7 @@ const SETTING_TIPS: Record<string, string> = {
   "Confirm above":
     "CLI asks for confirmation when reclaimable space exceeds this. Accepts 1mb, 0.5kb, 5G. Default ~5 GiB.",
   "Move cleaned files to Trash (safer)":
-    "GUI clean moves items to Trash instead of permanent delete. You can restore from the Trash panel.",
+    "Moves cleaned files to Trash, where you can restore them. Docker and package managers handle their own removals.",
   "Include Docker volumes":
     "Also remove unused Docker volumes (named and anonymous). Off by default — volumes can hold app data.",
   "Never delete":
@@ -175,15 +180,42 @@ export default function App() {
   const [scanTotalCount, setScanTotalCount] = useState(0);
   const [disks, setDisks] = useState<DiskInfo[]>([]);
   const [trash, setTrash] = useState<TrashItem[]>([]);
+  const [confirmClean, setConfirmClean] = useState(false);
   const [report, setReport] = useState<ApplySummary | null>(null);
   const [busy, setBusy] = useState(false);
   const [applyProgress, setApplyProgress] = useState<ApplyProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const applyProgressRef = useRef<ApplyProgress | null>(null);
   const applyRafRef = useRef<number | null>(null);
+  const settingsFlush = useRef<FlushSettings | null>(null);
 
   useEffect(() => {
     apiGetConfig().then(setConfig).catch((e) => setError(String(e)));
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    const window = getCurrentWindow();
+    let closing = false;
+    const unlisten = window.onCloseRequested(async (event) => {
+      const flush = settingsFlush.current;
+      if (!flush) return;
+      if (closing) {
+        event.preventDefault();
+        return;
+      }
+      closing = true;
+      try {
+        if (!await flush()) event.preventDefault();
+      } catch (e) {
+        event.preventDefault();
+        setError(String(e));
+      } finally {
+        closing = false;
+      }
+    });
+    unlisten.catch((e) => setError(String(e)));
+    return () => { void unlisten.then((dispose) => dispose()).catch(() => undefined); };
   }, []);
 
   useEffect(() => {
@@ -283,7 +315,7 @@ export default function App() {
   }, [config, allActions]);
 
   async function runScan() {
-    if (!config) return;
+    if (!config || busy || scanning) return;
     setScanning(true);
     setError(null);
     setScanPhase("starting");
@@ -332,7 +364,8 @@ export default function App() {
   }
 
   async function cleanSelected() {
-    if (!config || selectedActions.length === 0) return;
+    if (!config || !canClean(selectedActions.length, busy, scanning)) return;
+    setConfirmClean(false);
     setBusy(true);
     setError(null);
     setApplyProgress({
@@ -343,21 +376,17 @@ export default function App() {
       path: "",
     });
     try {
-      const { summary } = await apiApplySelected(config, selectedActions);
-      setReport(summary);
-      const removed = new Set(selectedActions.map((a) => a.id));
-      startTransition(() => {
-        setResults((prev) =>
-          prev.map((r) => ({
-            ...r,
-            actions: r.actions.filter((a) => !removed.has(a.id)),
-            reclaimable_bytes: r.actions
-              .filter((a) => !removed.has(a.id))
-              .reduce((s, a) => s + a.bytes, 0),
-          })),
-        );
-        setSelection(emptyItemSelection());
+      const { summary, completed_ids } = await apiApplySelected(config, selectedActions);
+      const completed = new Set(completed_ids);
+      setResults((prev) => prev.map((phase) => {
+        const actions = phase.actions.filter((action) => !completed.has(action.id));
+        return { ...phase, actions, reclaimable_bytes: actions.reduce((sum, action) => sum + action.bytes, 0) };
+      }));
+      setSelection({
+        ...emptyItemSelection(),
+        ids: new Set(summary.issues.map((issue) => issue.id)),
       });
+      setReport(summary);
       refreshDisks();
       refreshTrash();
     } catch (e) {
@@ -405,18 +434,15 @@ export default function App() {
     setSelection(selectionWithSized(allActions));
   }
 
-  async function saveSettings(next?: Config) {
-    const c = next ?? config;
-    if (!c) return;
-    setBusy(true);
-    try {
-      await apiSaveConfig(c);
-      if (next) setConfig(next);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
+  const saveSettings = useCallback(async (next: Config) => {
+    await apiSaveConfig(next);
+    setConfig(next);
+  }, []);
+
+  async function navigate(next: Panel) {
+    if (next === panel) return;
+    if (panel === "settings" && settingsFlush.current && !(await settingsFlush.current())) return;
+    setPanel(next);
   }
 
   if (!config) {
@@ -437,7 +463,8 @@ export default function App() {
           <button
             key={n.id}
             className={`nav-btn ${panel === n.id ? "active" : ""}`}
-            onClick={() => setPanel(n.id)}
+            disabled={busy}
+            onClick={() => void navigate(n.id)}
           >
             {n.label}
           </button>
@@ -462,6 +489,7 @@ export default function App() {
             phaseStatus={phaseStatus}
             config={config}
             scanning={scanning}
+            busy={busy}
             scanPhase={scanPhase}
             selectedCount={selectedActions.length}
             onScan={runScan}
@@ -545,7 +573,7 @@ export default function App() {
         )}
 
         {panel === "settings" && (
-          <SettingsPanel config={config} setConfig={setConfig} onSave={saveSettings} busy={busy} />
+          <SettingsPanel config={config} onSave={saveSettings} flushRef={settingsFlush} />
         )}
 
         {(panel === "scan" || panel === "review") && (
@@ -590,7 +618,10 @@ export default function App() {
               <button
                 className="btn btn-primary"
                 disabled={!canClean(selectedActions.length, busy, scanning)}
-                onClick={cleanSelected}
+                onClick={() => {
+                  if (!config.gui_use_trash || selectedActions.some(isCommandAction)) setConfirmClean(true);
+                  else void cleanSelected();
+                }}
               >
                 {scanning
                   ? "Scanning…"
@@ -601,18 +632,56 @@ export default function App() {
         )}
       </main>
 
+      {confirmClean && (
+        <ConfirmDialog
+          title="Clean selected items?"
+          confirmLabel="Clean"
+          danger
+          onConfirm={() => void cleanSelected()}
+          onCancel={() => setConfirmClean(false)}
+        >
+          <p>Clean {selectedActions.length} selected items.</p>
+          {config.gui_use_trash && selectedActions.some((a) => !isCommandAction(a)) && (
+            <p>Selected files will move to Trash.</p>
+          )}
+          {selectedActions.some((a) => a.kind === "docker_cmd") && (
+            <p>Docker will permanently remove eligible resources.</p>
+          )}
+          {selectedActions.some((a) => a.phase === "apps") && (
+            <ul className="cleanup-issues">
+              {selectedActions.filter((a) => a.phase === "apps").map((a) => (
+                <li key={a.id}>
+                  {a.kind === "snap_remove" ? "Uninstall Snap" : a.kind === "flatpak_uninstall" ? "Uninstall Flatpak" : config.gui_use_trash ? "Move to Trash" : "Delete"} · {a.path}
+                </li>
+              ))}
+            </ul>
+          )}
+          {selectedActions.some((a) => a.kind === "snap_remove") && (
+            <p>Snap will ask for administrator authentication once for the selected apps.</p>
+          )}
+          {selectedActions.some((a) => a.kind === "flatpak_uninstall") && (
+            <p>Flatpak may request authorization for system installations.</p>
+          )}
+          {!config.gui_use_trash && selectedActions.some((a) => !isCommandAction(a)) && (
+            <p>Selected files will be permanently deleted.</p>
+          )}
+        </ConfirmDialog>
+      )}
+
       {report && (
         <div className="overlay" onClick={() => setReport(null)}>
-          <div className="report-sheet" onClick={(e) => e.stopPropagation()}>
-            <h3>Space returned</h3>
+          <div className="report-sheet cleanup-report" role="dialog" aria-modal="true" aria-label="Cleanup results" onClick={(e) => e.stopPropagation()}>
+            <h3>Cleanup results</h3>
             <p style={{ color: "var(--muted)", margin: 0 }}>
-              {report.files_deleted} items cleaned
+              {report.files_deleted} {report.files_deleted === 1 ? "item" : "items"} cleaned
               {report.failures ? ` · ${report.failures} failed` : ""}
+              {report.skipped ? ` · ${report.skipped} skipped` : ""}
             </p>
             <div className="big">{formatBytesLocal(report.bytes_reclaimed)}</div>
-            <p style={{ color: "var(--muted)", marginTop: 0 }}>freed</p>
+            <p className="meta">Reported reclaimed space</p>
+            {report.bytes_trashed > 0 && <p>{formatBytesLocal(report.bytes_trashed)} moved to Trash</p>}
             <div style={{ textAlign: "left", margin: "18px 0 24px" }}>
-              {report.by_phase.map(([phase, bytes]) => (
+              {report.by_phase.filter(([, bytes]) => bytes > 0).map(([phase, bytes]) => (
                 <div
                   key={phase}
                   style={{
@@ -627,6 +696,16 @@ export default function App() {
                 </div>
               ))}
             </div>
+            {report.issues.length > 0 && (
+              <ul className="cleanup-issues">
+                {report.issues.map((issue) => (
+                  <li key={issue.id}>
+                    <strong>{PHASE_META[issue.phase]?.title ?? issue.phase} · {issue.path}</strong>
+                    <div className="meta">{issue.message}</div>
+                  </li>
+                ))}
+              </ul>
+            )}
             <button className="btn btn-primary" onClick={() => setReport(null)}>
               Done
             </button>
@@ -643,6 +722,7 @@ function ScanPanel({
   phaseStatus,
   config,
   scanning,
+  busy,
   scanPhase,
   selectedCount,
   onScan,
@@ -655,6 +735,7 @@ function ScanPanel({
   phaseStatus: Record<string, PhaseStatus>;
   config: Config;
   scanning: boolean;
+  busy: boolean;
   scanPhase: string;
   selectedCount: number;
   onScan: () => void;
@@ -695,7 +776,7 @@ function ScanPanel({
           <p>Choose categories, scan safely, then select items before anything is removed.</p>
         </div>
         <div style={{ textAlign: "right" }}>
-          <div className="meta">Can reclaim</div>
+          <div className="meta">Estimated cleanup</div>
           <div className="display-num">{totalLabel}</div>
         </div>
       </div>
@@ -711,7 +792,7 @@ function ScanPanel({
         </div>
       )}
 
-      <SelectionBar disabled={scanning} onSelectAll={onSelectAll} onDeselectAll={onDeselectAll} />
+      <SelectionBar disabled={scanning || busy} onSelectAll={onSelectAll} onDeselectAll={onDeselectAll} />
 
       <div className="row-list">
         {phases.map((name) => {
@@ -724,11 +805,11 @@ function ScanPanel({
               <input
                 type="checkbox"
                 checked={!skipped}
-                disabled={scanning}
+                disabled={scanning || busy}
                 onChange={(e) => onTogglePhase(name, !e.target.checked)}
               />
               <div>
-                <strong>{meta.title}</strong>
+                <strong title={r?.notes.join("\n")}>{meta.title}</strong>
                 <div className="meta">{meta.blurb}</div>
               </div>
               <span className={`chip ${meta.risk}`}>{meta.risk === "low" ? "Low risk" : "Review"}</span>
@@ -747,7 +828,7 @@ function ScanPanel({
       )}
 
       <div>
-        <button className="btn btn-primary" onClick={onScan} disabled={scanning}>
+        <button className="btn btn-primary" onClick={onScan} disabled={scanning || busy}>
           {scanning ? "Scanning…" : results.length || anyDone ? "Scan again" : "Scan"}
         </button>
       </div>
@@ -990,181 +1071,203 @@ function TrashPanel({
   );
 }
 
+function readSettings(form: HTMLFormElement, config: Config): Config {
+  const values = new FormData(form);
+  function days(name: string) {
+    const value = String(values.get(name)).trim();
+    if (!/^\d+$/.test(value) || Number(value) > 0xffffffff) {
+      throw new Error("Enter a whole number of days (0 or more).");
+    }
+    return Number(value);
+  }
+  function size(name: string, previous: number) {
+    const text = String(values.get(name));
+    if (text === formatBytesLocal(previous)) return previous;
+    const bytes = parseSizeLocal(text);
+    if (bytes === null || !Number.isSafeInteger(bytes)) {
+      throw new Error("Enter a valid size, such as 1 MB or 5 GB.");
+    }
+    return bytes;
+  }
+  return {
+    ...config,
+    docker_unused_days: days("docker_unused_days"),
+    file_unused_days: days("file_unused_days"),
+    app_unused_days: days("app_unused_days"),
+    min_file_size: size("min_file_size", config.min_file_size),
+    min_dupe_size: size("min_dupe_size", config.min_dupe_size),
+    confirm_above: size("confirm_above", config.confirm_above),
+    dedupe_keep: String(values.get("dedupe_keep")),
+    journal_vacuum: String(values.get("journal_vacuum")).trim(),
+    never_delete: String(values.get("never_delete")).split("\n").map((line) => line.trim()).filter(Boolean),
+    gui_use_trash: values.has("gui_use_trash"),
+    include_docker_volumes: values.has("include_docker_volumes"),
+    include_hf_cache: values.has("include_hf_cache"),
+  };
+}
+
 function SettingsPanel({
   config,
-  setConfig,
   onSave,
-  busy,
+  flushRef,
 }: {
   config: Config;
-  setConfig: (c: Config) => void;
-  onSave: (next?: Config) => void;
-  busy: boolean;
+  onSave: (next: Config) => Promise<void>;
+  flushRef: React.RefObject<FlushSettings | null>;
 }) {
-  const [minFileText, setMinFileText] = useState(() => formatBytesLocal(config.min_file_size));
-  const [minDupeText, setMinDupeText] = useState(() => formatBytesLocal(config.min_dupe_size));
-  const [confirmText, setConfirmText] = useState(() => formatBytesLocal(config.confirm_above));
-  const [sizeError, setSizeError] = useState<string | null>(null);
-  const [neverText, setNeverText] = useState(() => (config.never_delete ?? []).join("\n"));
+  const formRef = useRef<HTMLFormElement>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const revision = useRef(0);
+  const savedRevision = useRef(0);
+  const pending = useRef<{ revision: number; saved: Promise<boolean> } | null>(null);
+  const [status, setStatus] = useState<"saved" | "changed" | "saving" | "error">("saved");
+  const [error, setError] = useState("");
+  const [formKey, setFormKey] = useState(0);
 
-  useEffect(() => {
-    setMinFileText(formatBytesLocal(config.min_file_size));
-  }, [config.min_file_size]);
-  useEffect(() => {
-    setMinDupeText(formatBytesLocal(config.min_dupe_size));
-  }, [config.min_dupe_size]);
-  useEffect(() => {
-    setConfirmText(formatBytesLocal(config.confirm_above));
-  }, [config.confirm_above]);
-
-  function commitSizes(): Config | null {
-    const minFile = parseSizeLocal(minFileText);
-    const minDupe = parseSizeLocal(minDupeText);
-    const confirm = parseSizeLocal(confirmText);
-    if (minFile === null || minDupe === null || confirm === null) {
-      setSizeError("Invalid size (try 1mb, 0.5kb, 5G)");
-      return null;
+  const flush = useCallback((): Promise<boolean> => {
+    window.clearTimeout(timer.current);
+    const currentRevision = revision.current;
+    const form = formRef.current;
+    if (!form || currentRevision === savedRevision.current) return Promise.resolve(true);
+    if (pending.current?.revision === currentRevision) return pending.current.saved;
+    let next: Config;
+    try {
+      next = readSettings(form, config);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setStatus("error");
+      return Promise.resolve(false);
     }
-    setSizeError(null);
-    const next = {
-      ...config,
-      never_delete: neverText
-        .split("\n")
-        .map((l) => l.trim())
-        .filter(Boolean),
-      min_file_size: minFile,
-      min_dupe_size: minDupe,
-      confirm_above: confirm,
-    };
-    setMinFileText(formatBytesLocal(minFile));
-    setMinDupeText(formatBytesLocal(minDupe));
-    setConfirmText(formatBytesLocal(confirm));
-    setConfig(next);
-    return next;
-  }
+    const saved = (pending.current?.saved ?? Promise.resolve(true)).then(async () => {
+      try {
+        if (revision.current === currentRevision) setStatus("saving");
+        await onSave(next);
+        savedRevision.current = currentRevision;
+        if (revision.current === currentRevision) setStatus("saved");
+        return true;
+      } catch (e) {
+        if (revision.current === currentRevision) {
+          setError(e instanceof Error ? e.message : String(e));
+          setStatus("error");
+        }
+        return false;
+      } finally {
+        if (pending.current?.revision === currentRevision) pending.current = null;
+      }
+    });
+    pending.current = { revision: currentRevision, saved };
+    return saved;
+  }, [config, onSave]);
 
-  function handleSave() {
-    const next = commitSizes();
-    if (!next) return;
-    onSave(next);
-  }
+  useEffect(() => {
+    flushRef.current = async () => {
+      let currentRevision;
+      do {
+        currentRevision = revision.current;
+        if (!await flush()) return false;
+      } while (revision.current !== currentRevision);
+      return true;
+    };
+    return () => { flushRef.current = null; };
+  }, [flush, flushRef]);
+
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  const checks = [
+    ["gui_use_trash", "Move cleaned files to Trash (safer)"],
+    ["include_docker_volumes", "Include Docker volumes"],
+    ["include_hf_cache", "Allow HuggingFace / torch cache cleanup"],
+  ] as const;
 
   return (
-    <div className="panel">
-      <div className="panel-header">
-        <h2>Settings</h2>
-        <p>Thresholds and safety options. Hover a name for details. Saved to your user config.</p>
-      </div>
-      <div className="settings-grid">
-        <Field
-          label="Docker unused days"
-          tip={SETTING_TIPS["Docker unused days"]}
-          value={config.docker_unused_days}
-          onChange={(v) => setConfig({ ...config, docker_unused_days: Number(v) })}
-        />
-        <Field
-          label="File unused days"
-          tip={SETTING_TIPS["File unused days"]}
-          value={config.file_unused_days}
-          onChange={(v) => setConfig({ ...config, file_unused_days: Number(v) })}
-        />
-        <Field
-          label="App unused days"
-          tip={SETTING_TIPS["App unused days"]}
-          value={config.app_unused_days}
-          onChange={(v) => setConfig({ ...config, app_unused_days: Number(v) })}
-        />
-        <SizeField
-          label="Min file size"
-          tip={SETTING_TIPS["Min file size"]}
-          value={minFileText}
-          onChange={(v) => {
-            setMinFileText(v);
-            setSizeError(null);
-          }}
-          onCommit={commitSizes}
-        />
-        <SizeField
-          label="Min dupe size"
-          tip={SETTING_TIPS["Min dupe size"]}
-          value={minDupeText}
-          onChange={(v) => {
-            setMinDupeText(v);
-            setSizeError(null);
-          }}
-          onCommit={commitSizes}
-        />
-        <div className="field">
-          <TipLabel text="Dedupe keep" tip={SETTING_TIPS["Dedupe keep"]} />
-          <select
-            value={config.dedupe_keep}
-            onChange={(e) => setConfig({ ...config, dedupe_keep: e.target.value })}
-          >
-            <option value="newest">newest</option>
-            <option value="oldest">oldest</option>
-            <option value="first">first</option>
-          </select>
+    <form
+      className="settings-form"
+      key={formKey}
+      ref={formRef}
+      onChange={() => {
+        revision.current += 1;
+        setStatus("changed");
+        window.clearTimeout(timer.current);
+        timer.current = window.setTimeout(() => void (flushRef.current ?? flush)(), 450);
+      }}
+      onSubmit={(event) => {
+        event.preventDefault();
+        void flush();
+      }}
+    >
+      <div className="panel settings-content">
+        <div className="panel-header">
+          <h2>Settings</h2>
+          <p>Changes are saved automatically to your user config.</p>
         </div>
-        <Field
-          label="Journal vacuum"
-          tip={SETTING_TIPS["Journal vacuum"]}
-          value={config.journal_vacuum}
-          onChange={(v) => setConfig({ ...config, journal_vacuum: String(v) })}
-        />
-        <SizeField
-          label="Confirm above"
-          tip={SETTING_TIPS["Confirm above"]}
-          value={confirmText}
-          onChange={(v) => {
-            setConfirmText(v);
-            setSizeError(null);
-          }}
-          onCommit={commitSizes}
-        />
+        <div className="settings-grid">
+          <SettingsField label="Docker unused days" name="docker_unused_days" value={config.docker_unused_days} />
+          <SettingsField label="File unused days" name="file_unused_days" value={config.file_unused_days} />
+          <SettingsField label="App unused days" name="app_unused_days" value={config.app_unused_days} />
+          <SettingsField label="Min file size" name="min_file_size" value={formatBytesLocal(config.min_file_size)} />
+          <SettingsField label="Min dupe size" name="min_dupe_size" value={formatBytesLocal(config.min_dupe_size)} />
+          <div className="field">
+            <TipLabel text="Dedupe keep" tip={SETTING_TIPS["Dedupe keep"]} />
+            <select name="dedupe_keep" aria-label="Dedupe keep" defaultValue={config.dedupe_keep}>
+              <option value="newest">newest</option>
+              <option value="oldest">oldest</option>
+              <option value="first">first</option>
+            </select>
+          </div>
+          <SettingsField label="Journal vacuum" name="journal_vacuum" value={config.journal_vacuum} />
+          <SettingsField label="Confirm above" name="confirm_above" value={formatBytesLocal(config.confirm_above)} />
+        </div>
+        <div className="field never-delete">
+          <TipLabel text="Never delete (patterns)" tip={SETTING_TIPS["Never delete"]} />
+          <textarea
+            aria-label="Never delete patterns"
+            name="never_delete"
+            rows={5}
+            spellCheck={false}
+            defaultValue={config.never_delete.join("\n")}
+          />
+          <small>
+            Always protected as well: system dirs, git repos, Python/conda envs, hidden files,
+            libraries (.so), executables, configs and databases.
+          </small>
+        </div>
+        <div>
+          {checks.map(([name, label]) => (
+            <label key={name} className="check tip-check" data-tip={SETTING_TIPS[label]}>
+              <input type="checkbox" name={name} defaultChecked={config[name]} />
+              <span>{label}</span>
+            </label>
+          ))}
+        </div>
       </div>
-      {sizeError && (
-        <p style={{ color: "#7a4545", margin: "0 0 12px" }}>{sizeError}</p>
-      )}
-      <div className="field never-delete">
-        <TipLabel text="Never delete (patterns)" tip={SETTING_TIPS["Never delete"]} />
-        <textarea
-          aria-label="Never delete patterns"
-          rows={5}
-          spellCheck={false}
-          placeholder={"~/projects\npath/*.py\n*.co*\nre:/data/.*\\.(iso|img)$"}
-          value={neverText}
-          onChange={(e) => setNeverText(e.target.value)}
-        />
-        <small>
-          Always protected as well: system dirs, git repos, Python/conda envs, hidden files,
-          libraries (.so), executables, configs and databases.
-        </small>
+      <div className="footer-bar settings-footer">
+        {status === "error" ? <span role="alert" className="settings-error">{error}</span> : (
+          <span className="meta" role="status">
+            {status === "saved" ? "Settings saved" : status === "saving" ? "Saving…" : "Unsaved changes"}
+          </span>
+        )}
+        <div className="settings-actions">
+          {status === "error" && !pending.current && (
+            <button type="button" className="btn btn-ghost" onClick={() => {
+              setFormKey((key) => key + 1);
+              savedRevision.current = revision.current;
+              setStatus("saved");
+            }}>Discard changes</button>
+          )}
+          <button type="submit" className="btn btn-primary" disabled={status === "saved" || status === "saving"}>
+            Save settings
+          </button>
+        </div>
       </div>
-      <div>
-        <CheckOption
-          label="Move cleaned files to Trash (safer)"
-          tip={SETTING_TIPS["Move cleaned files to Trash (safer)"]}
-          checked={config.gui_use_trash}
-          onChange={(v) => setConfig({ ...config, gui_use_trash: v })}
-        />
-        <CheckOption
-          label="Include Docker volumes"
-          tip={SETTING_TIPS["Include Docker volumes"]}
-          checked={config.include_docker_volumes}
-          onChange={(v) => setConfig({ ...config, include_docker_volumes: v })}
-        />
-        <CheckOption
-          label="Allow HuggingFace / torch cache cleanup"
-          tip={SETTING_TIPS["Allow HuggingFace / torch cache cleanup"]}
-          checked={config.include_hf_cache}
-          onChange={(v) => setConfig({ ...config, include_hf_cache: v })}
-        />
-      </div>
-      <div>
-        <button className="btn btn-primary" onClick={handleSave} disabled={busy}>
-          {busy ? "Saving…" : "Save settings"}
-        </button>
-      </div>
+    </form>
+  );
+}
+
+function SettingsField({ label, name, value }: { label: string; name: keyof Config; value: string | number }) {
+  return (
+    <div className="field">
+      <TipLabel text={label} tip={SETTING_TIPS[label]} />
+      <input name={name} aria-label={label} defaultValue={value} inputMode={typeof value === "number" ? "numeric" : undefined} />
     </div>
   );
 }
@@ -1176,73 +1279,6 @@ function TipLabel({ text, tip }: { text: string; tip: string }) {
       <span className="tip-mark" aria-hidden>
         ?
       </span>
-    </label>
-  );
-}
-
-function Field({
-  label,
-  tip,
-  value,
-  onChange,
-}: {
-  label: string;
-  tip: string;
-  value: string | number;
-  onChange: (v: string | number) => void;
-}) {
-  return (
-    <div className="field">
-      <TipLabel text={label} tip={tip} />
-      <input value={value} onChange={(e) => onChange(e.target.value)} />
-    </div>
-  );
-}
-
-function SizeField({
-  label,
-  tip,
-  value,
-  onChange,
-  onCommit,
-}: {
-  label: string;
-  tip: string;
-  value: string;
-  onChange: (v: string) => void;
-  onCommit: () => unknown;
-}) {
-  return (
-    <div className="field">
-      <TipLabel text={label} tip={tip} />
-      <input
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        onBlur={() => {
-          onCommit();
-        }}
-        placeholder="1mb"
-        spellCheck={false}
-      />
-    </div>
-  );
-}
-
-function CheckOption({
-  label,
-  tip,
-  checked,
-  onChange,
-}: {
-  label: string;
-  tip: string;
-  checked: boolean;
-  onChange: (v: boolean) => void;
-}) {
-  return (
-    <label className="check tip-check" data-tip={tip}>
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
-      <span>{label}</span>
     </label>
   );
 }

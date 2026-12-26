@@ -65,6 +65,7 @@ pub struct ScanDone {
 #[derive(Clone, Serialize)]
 pub struct ApplyDone {
     pub summary: ApplySummary,
+    pub completed_ids: Vec<String>,
 }
 
 /// Saved never-delete patterns always apply, even if the UI sent a stale config.
@@ -121,6 +122,7 @@ pub async fn start_scan(
     mut config: Config,
 ) -> Result<ScanDone, String> {
     config.apply = false;
+    config.exclude_trash_from_scan = true;
     merge_saved_never_delete(&mut config);
     let app2 = app.clone();
     let results = tauri::async_runtime::spawn_blocking(move || {
@@ -175,16 +177,49 @@ pub async fn start_scan(
 #[tauri::command]
 pub async fn apply_selected(
     app: AppHandle,
+    state: State<'_, AppState>,
     config: Config,
     actions: Vec<Action>,
 ) -> Result<ApplyDone, String> {
     let mut cfg = config;
     cfg.apply = true;
     merge_saved_never_delete(&mut cfg);
+    // Execute the current scan's actions, including package names, from native state.
+    let mut ids: std::collections::HashSet<_> = actions.into_iter().map(|a| a.id).collect();
+    let mut actions: Vec<_> = state
+        .last_results
+        .lock()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .flat_map(|phase| &phase.actions)
+        .filter(|action| ids.remove(&action.id))
+        .cloned()
+        .collect();
+    if !ids.is_empty() {
+        return Err("Selection changed. Scan again before cleaning.".into());
+    }
+    for action in &mut actions {
+        if action.kind == "snap_remove" {
+            let name = &action.path;
+            if !name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                || !name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
+            {
+                return Err(format!("Invalid Snap name: {name}"));
+            }
+            // Only this fixed system executable and subcommand cross the privilege boundary.
+            action.command = Some(vec![
+                "/usr/bin/pkexec".into(),
+                "--disable-internal-agent".into(),
+                "/usr/bin/snap".into(),
+                "remove".into(),
+                name.clone(),
+            ]);
+        }
+    }
     let use_trash = cfg.gui_use_trash;
     let jobs = default_apply_jobs();
     let app2 = app.clone();
-    let summary = tauri::async_runtime::spawn_blocking(move || {
+    let done = tauri::async_runtime::spawn_blocking(move || {
         // Cap event rate so the webview stays smooth on multi-thousand deletes.
         let last_emit = Mutex::new(Instant::now() - Duration::from_secs(1));
         let min_interval = Duration::from_millis(100);
@@ -198,13 +233,21 @@ pub async fn apply_selected(
             }
         });
         let _ = write_report(&cfg, &[], &log);
-        summary
+        ApplyDone {
+            summary,
+            completed_ids: log.into_iter().filter(|record| record.applied)
+                .map(|record| record.action.id).collect(),
+        }
     })
     .await
     .map_err(|e| e.to_string())?;
-    let done = ApplyDone {
-        summary: summary.clone(),
-    };
+    let completed: std::collections::HashSet<_> = done.completed_ids.iter().collect();
+    if let Ok(mut results) = state.last_results.lock() {
+        for phase in results.iter_mut() {
+            phase.actions.retain(|action| !completed.contains(&action.id));
+            phase.reclaimable_bytes = phase.actions.iter().map(|action| action.bytes).sum();
+        }
+    }
     let _ = app.emit("apply-done", done.clone());
     Ok(done)
 }

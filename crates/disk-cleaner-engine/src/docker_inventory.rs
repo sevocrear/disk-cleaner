@@ -51,6 +51,9 @@ pub struct BuildCacheRecord {
     /// Approximate (buildx prints "3 weeks ago"); None = never used since creation.
     pub last_used: Option<i64>,
     pub reclaimable: bool,
+    pub shared: bool,
+    pub record_type: String,
+    pub parents: Vec<String>,
     pub description: String,
 }
 
@@ -251,6 +254,12 @@ pub fn parse_buildx_du(stdout: &str, now: i64) -> Vec<BuildCacheRecord> {
         last_used_at: String,
         #[serde(rename = "Reclaimable", default)]
         reclaimable: bool,
+        #[serde(rename = "Shared", default)]
+        shared: bool,
+        #[serde(rename = "Type", default)]
+        record_type: String,
+        #[serde(rename = "Parents", default)]
+        parents: Option<Vec<String>>,
         #[serde(rename = "Description", default)]
         description: String,
     }
@@ -263,6 +272,9 @@ pub fn parse_buildx_du(stdout: &str, now: i64) -> Vec<BuildCacheRecord> {
             created: parse_buildx_time(&r.created_at),
             last_used: parse_human_ago(&r.last_used_at, now),
             reclaimable: r.reclaimable,
+            shared: r.shared,
+            record_type: r.record_type,
+            parents: r.parents.unwrap_or_default(),
             description: r.description,
         })
         .collect()
@@ -273,7 +285,24 @@ pub fn summarize_build_cache(
     days: u32,
     now: i64,
 ) -> BuildCacheSummary {
-    let cutoff = now - days as i64 * 86_400;
+    let cutoff = now - (i64::from(days) * 24).max(1) * 3600;
+    let eligible = |record: &BuildCacheRecord| {
+        record.reclaimable
+            && !record.shared
+            && !matches!(record.record_type.as_str(), "internal" | "frontend")
+            && record.last_used.or(record.created).is_some_and(|t| t < cutoff)
+    };
+
+    // An old parent remains referenced while a descendant stays in the cache.
+    let by_id: HashMap<_, _> = records.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut retained = std::collections::HashSet::new();
+    let mut pending: Vec<_> = records.iter().filter(|r| !eligible(r)).collect();
+    while let Some(record) = pending.pop() {
+        if retained.insert(record.id.as_str()) {
+            pending.extend(record.parents.iter().filter_map(|id| by_id.get(id.as_str()).copied()));
+        }
+    }
+
     let mut sum = BuildCacheSummary {
         available: true,
         records: records.len(),
@@ -282,12 +311,10 @@ pub fn summarize_build_cache(
     };
     for r in records {
         sum.total_bytes += r.bytes;
-        if !r.reclaimable {
-            continue;
+        if r.reclaimable && !r.shared {
+            sum.reclaimable_bytes += r.bytes;
         }
-        sum.reclaimable_bytes += r.bytes;
-        let last = r.last_used.or(r.created).unwrap_or(now);
-        if last < cutoff {
+        if !retained.contains(r.id.as_str()) {
             sum.stale_bytes += r.bytes;
             sum.stale_records += 1;
         }
@@ -402,6 +429,16 @@ pub fn list_containers(cfg: &Config) -> Result<Vec<ContainerInfo>, String> {
 }
 
 pub fn list_images(cfg: &Config, store: &UsageStore, now: i64) -> Result<Vec<DockerImage>, String> {
+    let containers = list_containers(cfg)?;
+    list_images_for_containers(cfg, store, now, &containers)
+}
+
+pub(crate) fn list_images_for_containers(
+    cfg: &Config,
+    store: &UsageStore,
+    now: i64,
+    containers: &[ContainerInfo],
+) -> Result<Vec<DockerImage>, String> {
     let cp = run_command(
         &[s("docker"), s("image"), s("ls"), s("-q"), s("--no-trunc")],
         cfg,
@@ -410,8 +447,7 @@ pub fn list_images(cfg: &Config, store: &UsageStore, now: i64) -> Result<Vec<Doc
         return Err(format!("docker image ls failed: {}", cp.stderr.trim()));
     }
     let mut images = parse_image_inspect(&inspect_json("image", &lines(&cp.stdout), cfg)?)?;
-    let containers = list_containers(cfg)?;
-    attach_usage(&mut images, &containers, store, now);
+    attach_usage(&mut images, containers, store, now);
     images.sort_by_key(|i| std::cmp::Reverse(i.bytes));
     Ok(images)
 }
@@ -458,13 +494,13 @@ pub fn inventory(cfg: &Config, days: u32) -> DockerInventory {
     inv
 }
 
-/// `docker builder prune` for cache unused longer than `days` (BuildKit last-used time).
+/// Prune private cache on the same Buildx builder used for inventory.
 pub fn builder_prune_command(days: u32) -> Vec<String> {
     vec![
         s("docker"),
-        s("builder"),
+        s("buildx"),
         s("prune"),
-        s("-af"),
+        s("-f"),
         s("--filter"),
         crate::util::docker_until_filter(days),
     ]
@@ -670,14 +706,26 @@ garbage"#;
     }
 
     #[test]
+    fn old_layers_needed_by_younger_cache_are_excluded() {
+        let out = r#"{"ID":"base","Size":"1GB","LastUsedAt":"2 months ago","Reclaimable":true}
+{"ID":"parent","Size":"1GB","LastUsedAt":"2 months ago","Reclaimable":true,"Parents":["base"]}
+{"ID":"fresh","Size":"1GB","LastUsedAt":"1 day ago","Reclaimable":true,"Parents":["parent"]}
+{"ID":"shared","Size":"1GB","LastUsedAt":"2 months ago","Reclaimable":true,"Shared":true}
+{"ID":"unused","Size":"1GB","LastUsedAt":"2 months ago","Reclaimable":true,"Parents":["base"]}"#;
+        let sum = summarize_build_cache(&parse_buildx_du(out, NOW), 30, NOW);
+        assert_eq!(sum.stale_records, 1);
+        assert_eq!(sum.stale_bytes, parse_size("1GB").unwrap());
+    }
+
+    #[test]
     fn prune_command_uses_until_hours() {
         assert_eq!(
             builder_prune_command(30),
             vec![
                 "docker",
-                "builder",
+                "buildx",
                 "prune",
-                "-af",
+                "-f",
                 "--filter",
                 "until=720h"
             ]

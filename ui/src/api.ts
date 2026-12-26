@@ -203,19 +203,25 @@ export async function apiStartScan(config: Config): Promise<{ results: PhaseResu
   return invoke("start_scan", { config });
 }
 
-export async function apiApplySelected(config: Config, actions: Action[]): Promise<{ summary: ApplySummary }> {
+export async function apiApplySelected(config: Config, actions: Action[]): Promise<{ summary: ApplySummary; completed_ids: string[] }> {
   if (browser) {
+    const isTrashed = (a: Action) => config.gui_use_trash && ["delete_file", "delete_tree"].includes(a.kind);
+    const byPhase: Record<string, number> = {};
+    let trashed = 0;
+    for (const action of actions) {
+      if (isTrashed(action)) trashed += action.bytes;
+      byPhase[action.phase] = (byPhase[action.phase] ?? 0) + (isTrashed(action) ? 0 : action.bytes);
+    }
     return {
+      completed_ids: actions.map((a) => a.id),
       summary: {
         files_deleted: actions.length,
-        bytes_reclaimed: actions.reduce((s, a) => s + a.bytes, 0),
+        bytes_reclaimed: Object.values(byPhase).reduce((sum, bytes) => sum + bytes, 0),
         failures: 0,
-        by_phase: Object.entries(
-          actions.reduce<Record<string, number>>((acc, a) => {
-            acc[a.phase] = (acc[a.phase] || 0) + a.bytes;
-            return acc;
-          }, {}),
-        ),
+        skipped: 0,
+        bytes_trashed: trashed,
+        issues: [],
+        by_phase: Object.entries(byPhase),
       },
     };
   }
@@ -263,7 +269,7 @@ export async function apiDockerInventory(days: number): Promise<DockerInventory>
 }
 
 function mockSummary(bytes: number, items: number): ApplySummary {
-  return { files_deleted: items, bytes_reclaimed: bytes, failures: 0, by_phase: [["docker", bytes]] };
+  return { files_deleted: items, bytes_reclaimed: bytes, failures: 0, skipped: 0, bytes_trashed: 0, issues: [], by_phase: [["docker", bytes]] };
 }
 
 export async function apiDockerRemoveImages(ids: string[]): Promise<ApplySummary> {

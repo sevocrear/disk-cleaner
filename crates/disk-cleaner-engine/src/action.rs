@@ -96,7 +96,18 @@ pub struct ApplySummary {
     pub files_deleted: u64,
     pub bytes_reclaimed: u64,
     pub failures: u64,
+    pub skipped: u64,
+    pub bytes_trashed: u64,
+    pub issues: Vec<ApplyIssue>,
     pub by_phase: Vec<(String, u64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyIssue {
+    pub id: String,
+    pub phase: String,
+    pub path: String,
+    pub message: String,
 }
 
 /// Progress snapshot while applying selected actions.

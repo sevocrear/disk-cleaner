@@ -1000,3 +1000,51 @@ button {
     display: none;
   }
 }
+
+
+.cleanup-report {
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+}
+
+.cleanup-issues {
+  margin: 0 0 20px;
+  padding-left: 1.25rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.cleanup-issues li + li {
+  margin-top: 8px;
+}
+
+.settings-form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.settings-content {
+  overflow: auto;
+}
+
+.settings-content > * {
+  flex-shrink: 0;
+}
+
+.settings-footer {
+  flex-shrink: 0;
+  gap: 12px;
+}
+
+.settings-error {
+  color: #7a4545;
+  overflow-wrap: anywhere;
+}
+
+.settings-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 8px;
+}
