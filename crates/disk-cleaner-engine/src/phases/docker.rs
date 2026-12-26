@@ -2,7 +2,8 @@ use crate::action::{Action, PhaseResult};
 use crate::cmd::{run_command, which_bin};
 use crate::config::Config;
 use crate::docker_inventory::{
-    builder_prune_command, list_build_cache, list_images, stale_images, summarize_build_cache,
+    builder_prune_command, image_remove_actions, list_build_cache, list_containers,
+    list_images_for_containers, stale_images, summarize_build_cache,
 };
 use crate::docker_track::{store_path, UsageStore};
 use crate::util::{docker_until_filter, parse_docker_system_df};
@@ -34,93 +35,71 @@ pub fn phase_docker(cfg: &Config) -> PhaseResult {
         }
     }
 
-    let containers_est = df.get("Containers").copied().unwrap_or(0);
-    if containers_est > 0 {
-        result.add(
-            Action::new(
-                "docker",
-                "docker_cmd",
-                "container_prune",
-                containers_est,
-                &until,
-            )
-            .with_command(vec![
-                "docker".into(),
-                "container".into(),
-                "prune".into(),
-                "-f".into(),
-                "--filter".into(),
-                until.clone(),
-            ]),
-        );
-    } else {
-        result
-            .notes
-            .push("no reclaimable containers (skipped container_prune)".into());
-    }
-
     let now = chrono::Utc::now().timestamp();
-    let store = UsageStore::load(&store_path());
-    match list_images(cfg, &store, now) {
-        Ok(images) => {
-            let stale = stale_images(&images, cfg.docker_unused_days, now);
-            if stale.is_empty() {
-                result
-                    .notes
-                    .push("no unused images older than threshold".into());
-            } else {
-                let est = stale.iter().map(|i| i.bytes).sum();
-                let mut cmd = vec!["docker".into(), "rmi".into(), "-f".into()];
-                cmd.extend(stale.iter().map(|i| i.id.clone()));
+    let cutoff = now - (i64::from(cfg.docker_unused_days) * 24).max(1) * 3600;
+    match list_containers(cfg) {
+        Ok(containers) => {
+            let eligible = containers.iter().filter(|c| {
+                !c.running && c.created.is_some_and(|created| created < cutoff)
+            }).count();
+            if eligible > 0 {
                 result.add(
                     Action::new(
                         "docker",
                         "docker_cmd",
-                        "image_rmi",
-                        est,
-                        format!(
-                            "no containers, last used >{}d ago ({} images)",
-                            cfg.docker_unused_days,
-                            stale.len()
-                        ),
+                        "container_prune",
+                        df.get("Containers").copied().unwrap_or(0),
+                        format!("{eligible} stopped containers created before the cutoff (size is an upper bound)"),
                     )
-                    .with_command(cmd),
+                    .with_command(vec![
+                        "docker".into(), "container".into(), "prune".into(), "-f".into(),
+                        "--filter".into(), until,
+                    ]),
                 );
+            } else {
+                result.notes.push("no stopped containers older than threshold".into());
+            }
+
+            let store = UsageStore::load(&store_path());
+            match list_images_for_containers(cfg, &store, now, &containers) {
+                Ok(images) => {
+                    let ids: Vec<_> = stale_images(&images, cfg.docker_unused_days, now)
+                        .into_iter().map(|image| image.id.clone()).collect();
+                    if ids.is_empty() {
+                        result.notes.push("no unused images older than threshold".into());
+                    }
+                    match image_remove_actions(&images, &ids) {
+                        Ok(actions) => actions.into_iter().for_each(|action| result.add(action)),
+                        Err(e) => result.notes.push(format!("image planning failed: {e}")),
+                    }
+                }
+                Err(e) => result.notes.push(format!("image listing failed: {e}")),
             }
         }
-        Err(e) => result.notes.push(format!("image listing failed: {e}")),
+        Err(e) => result.notes.push(format!("container listing failed: {e}")),
     }
 
-    // BuildKit tracks last use per cache record; `until=` prunes by it.
-    let (cache_est, cache_detail) = match list_build_cache(cfg, now) {
-        Some(records) => {
-            let sum = summarize_build_cache(&records, cfg.docker_unused_days, now);
-            (
-                sum.stale_bytes,
-                format!(
-                    "build cache unused >{}d ({} records)",
-                    cfg.docker_unused_days, sum.stale_records
-                ),
-            )
-        }
-        // No buildx JSON: the df figure is an upper bound for the filtered prune.
-        None => (
-            df.get("Build Cache").copied().unwrap_or(0),
-            format!(
-                "build cache unused >{}d (size is an upper bound)",
-                cfg.docker_unused_days
-            ),
-        ),
-    };
-    if cache_est > 0 {
-        result.add(
-            Action::new("docker", "docker_cmd", "builder_prune", cache_est, cache_detail)
+    if let Some(records) = list_build_cache(cfg, now) {
+        let sum = summarize_build_cache(&records, cfg.docker_unused_days, now);
+        if sum.stale_records > 0 {
+            result.add(
+                Action::new(
+                    "docker",
+                    "docker_cmd",
+                    "builder_prune",
+                    sum.stale_bytes,
+                    format!(
+                        "estimated build cache unused >{}d ({} records)",
+                        cfg.docker_unused_days, sum.stale_records
+                    ),
+                )
                 .with_command(builder_prune_command(cfg.docker_unused_days)),
-        );
+            );
+        } else {
+            result.notes.push("no eligible build cache older than threshold".into());
+        }
     } else {
-        result
-            .notes
-            .push("no build cache older than threshold (skipped builder_prune)".into());
+        result.notes.push("build cache inventory unavailable (skipped buildx prune)".into());
     }
 
     let ncp = run_command(

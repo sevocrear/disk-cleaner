@@ -49,11 +49,10 @@ pub fn phase_apps(cfg: &Config) -> PhaseResult {
                 if act >= cutoff {
                     continue;
                 }
-                let size = if user_data.exists() {
-                    dir_size(&user_data)
-                } else {
-                    0
-                };
+                let size = parts.get(2).and_then(|revision| {
+                    let bundle = format!("/var/lib/snapd/snaps/{name}_{revision}.snap");
+                    std::fs::metadata(bundle).ok().map(|metadata| metadata.len())
+                }).unwrap_or(0);
                 let date = Utc
                     .timestamp_opt(act as i64, 0)
                     .single()
@@ -106,6 +105,7 @@ pub fn phase_apps(cfg: &Config) -> PhaseResult {
                     continue;
                 }
                 let Ok(meta) = entry.metadata() else { continue };
+                if !meta.is_file() { continue; }
                 #[cfg(unix)]
                 let last = {
                     use std::os::unix::fs::MetadataExt;
@@ -138,14 +138,21 @@ pub fn phase_apps(cfg: &Config) -> PhaseResult {
                 "flatpak".into(),
                 "list".into(),
                 "--app".into(),
-                "--columns=application".into(),
+                "--columns=application,arch,branch,installation".into(),
             ],
             cfg,
         );
         if cp.status == 0 {
-            for line in cp.stdout.lines() {
-                let app_id = line.trim();
-                if app_id.is_empty() || protect_apps.iter().any(|a| a == app_id) {
+            let mut installed: Vec<_> = cp.stdout.lines().filter_map(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                match fields.as_slice() {
+                    [app_id, arch, branch, installation] => Some((*installation, *app_id, *arch, *branch)),
+                    _ => None,
+                }
+            }).collect();
+            installed.sort_unstable();
+            for (installation, app_id, arch, branch) in installed {
+                if !app_id.contains('.') || protect_apps.iter().any(|a| a == app_id) {
                     continue;
                 }
                 let data = cfg.home.join(".var/app").join(app_id);
@@ -159,7 +166,12 @@ pub fn phase_apps(cfg: &Config) -> PhaseResult {
                 if act >= cutoff {
                     continue;
                 }
-                let size = if data.exists() { dir_size(&data) } else { 0 };
+                let scope = match installation {
+                    "user" => "--user".into(),
+                    "system" => "--system".into(),
+                    name => format!("--installation={name}"),
+                };
+                let reference = format!("app/{app_id}/{arch}/{branch}");
                 let date = Utc
                     .timestamp_opt(act as i64, 0)
                     .single()
@@ -169,15 +181,16 @@ pub fn phase_apps(cfg: &Config) -> PhaseResult {
                     Action::new(
                         "apps",
                         "flatpak_uninstall",
-                        app_id,
-                        size,
-                        format!("last_used={date}"),
+                        format!("{app_id} ({installation}: {arch}/{branch})"),
+                        0,
+                        format!("last_used={date} · installed size unknown"),
                     )
                     .with_command(vec![
                         "flatpak".into(),
                         "uninstall".into(),
                         "-y".into(),
-                        app_id.into(),
+                        scope,
+                        reference,
                     ]),
                 );
             }

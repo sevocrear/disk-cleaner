@@ -101,6 +101,9 @@ pub fn phase_caches(cfg: &Config) -> PhaseResult {
         }
     }
 
+    if cfg.exclude_trash_from_scan {
+        return result;
+    }
     let trash = cfg.home.join(".local/share/Trash");
     for sub in ["files", "info"] {
         let d = trash.join(sub);

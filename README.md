@@ -89,7 +89,7 @@ disk-cleaner-app
 | 🎬 Media | large items under Pictures, Videos, Music, Downloads |
 
 GUI panels: **Deep clean** · **Review** · **Overview** · **Docker** · **Disks** · **Trash** · **Settings**.  
-After a clean you get a short report (files removed, space freed).
+After a clean the report shows reported reclaimed space, files moved to Trash, and any cleanup errors.
 
 ### 🔎 Overview (ncdu-style)
 
@@ -142,7 +142,7 @@ container starts from `docker events`.
   ```
 
   An invalid pattern stops the scan instead of being ignored.
-- GUI defaults to **move to Trash**; permanent delete is a setting
+- The GUI moves files to **Trash** by default. Docker cleanup and package uninstall require confirmation. Snap removal on Ubuntu requests system authentication.
 - CLI `--apply` deletes permanently (same model as classic host cleaners)
 
 Config lives at `~/.config/disk-cleaner/config.toml` (`never_delete = [...]`).

@@ -61,7 +61,7 @@ describe("DockerPanel", () => {
     await user.click(within(dialog).getByRole("button", { name: "Remove" }));
 
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    expect(screen.getByRole("status")).toHaveTextContent("Removed 2 images: freed 31.6GB.");
+    expect(screen.getByRole("status")).toHaveTextContent("Removed 2 images. Reported reclaimed space: 31.6GB.");
     await waitFor(() => expect(screen.queryByText("vv-pipeline:latest")).not.toBeInTheDocument());
     expect(screen.getByText("0 selected")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Select unused > 30d \(0/ })).toBeDisabled();
@@ -100,7 +100,7 @@ describe("DockerPanel", () => {
     await user.click(within(card).getByRole("button", { name: /Prune cache unused > 30d/ }));
     const dialog = await screen.findByRole("dialog", { name: "Prune build cache?" });
     await user.click(within(dialog).getByRole("button", { name: "Prune" }));
-    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Pruned build cache: freed 41.5GB."));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Pruned build cache. Reported reclaimed space: 41.5GB."));
     await waitFor(() => expect(within(card).getByRole("button", { name: /Prune cache/ })).toBeDisabled());
   });
 

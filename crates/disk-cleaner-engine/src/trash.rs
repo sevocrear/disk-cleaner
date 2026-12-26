@@ -108,6 +108,13 @@ fn urlencoding_encode(s: &str) -> String {
 /// Move a path into XDG trash.
 pub fn move_to_trash(home: &Path, path: &Path) -> std::io::Result<()> {
     let (files_dir, info_dir) = trash_dirs(home);
+    let base = files_dir.parent().expect("trash files directory has a parent");
+    let source = path.parent().and_then(|parent| parent.canonicalize().ok());
+    if path.starts_with(base)
+        || base.canonicalize().ok().zip(source).is_some_and(|(base, parent)| parent.starts_with(base))
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "item is already in Trash"));
+    }
     fs::create_dir_all(&files_dir)?;
     fs::create_dir_all(&info_dir)?;
     let name = unique_trash_name(&files_dir, path)?;

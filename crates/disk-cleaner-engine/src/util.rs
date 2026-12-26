@@ -60,7 +60,7 @@ pub fn format_bytes(n: u64) -> String {
 }
 
 pub fn docker_until_filter(days: u32) -> String {
-    let hours = (days * 24).max(1);
+    let hours = (u64::from(days) * 24).max(1);
     format!("until={hours}h")
 }
 

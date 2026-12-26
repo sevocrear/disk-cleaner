@@ -46,9 +46,9 @@ describe("selection helpers", () => {
     expect(isCommandAction(action({ id: "3", kind: "unlink" }))).toBe(false);
   });
 
-  it("default-selects sized items and network_prune", () => {
+  it("default-selects sized items and commands with unknown sizes", () => {
     expect(isDefaultSelected(action({ id: "1", bytes: 10 }))).toBe(true);
-    expect(isDefaultSelected(action({ id: "2", bytes: 0, path: "network_prune" }))).toBe(true);
+    expect(isDefaultSelected(action({ id: "2", bytes: 0, kind: "docker_cmd", path: "network_prune" }))).toBe(true);
     expect(isDefaultSelected(action({ id: "3", bytes: 0, path: "/tmp/x" }))).toBe(false);
   });
 
@@ -114,9 +114,10 @@ describe("clean button", () => {
     expect(canClean(3, false, true)).toBe(false);
   });
 
-  it("always labels Move to Trash when trash mode is on", () => {
+  it("uses Clean for commands and Move to Trash for files", () => {
     const cmds = [action({ id: "d", kind: "docker_cmd", bytes: 0, command: ["docker", "prune"] })];
-    expect(cleanButtonLabel(cmds, true, false)).toBe("Move to Trash");
+    expect(cleanButtonLabel(cmds, true, false)).toBe("Clean");
+    expect(cleanButtonLabel([], true, false)).toBe("Move to Trash");
     expect(cleanButtonLabel(cmds, true, true)).toBe("Cleaning…");
     expect(cleanButtonLabel(cmds, false, false)).toBe("Clean");
   });

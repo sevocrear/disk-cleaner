@@ -68,9 +68,12 @@ export function DockerPanel({ config }: { config: Config }) {
   }
 
   function summaryText(s: ApplySummary, what: string): string {
-    return s.failures
-      ? `${what}: ${s.failures} failed — see the report for details.`
-      : `${what}: freed ${formatBytesLocal(s.bytes_reclaimed)}.`;
+    if (s.issues.length) {
+      return s.issues.map((issue) => `${issue.path}: ${issue.message}`).join("\n");
+    }
+    return s.bytes_reclaimed > 0
+      ? `${what}. Reported reclaimed space: ${formatBytesLocal(s.bytes_reclaimed)}.`
+      : `${what}.`;
   }
 
   async function confirm() {
@@ -162,18 +165,18 @@ export function DockerPanel({ config }: { config: Config }) {
               <strong>Build cache</strong>
               <span className="meta">
                 {bc.available
-                  ? `${formatBytesLocal(bc.total_bytes)} total · ${formatBytesLocal(bc.reclaimable_bytes)} not in use`
+                  ? `${formatBytesLocal(bc.total_bytes)} total · ${formatBytesLocal(bc.reclaimable_bytes)} private and unused`
                   : "buildx not available"}
               </span>
             </div>
             <p className="meta">
               {formatBytesLocal(bc.stale_bytes)} in {bc.stale_records} records unused for more than {days} days.
-              Pruning uses BuildKit's own last-used time.
+              Shared layers and records needed by newer cache are retained.
             </p>
             <div>
               <button
                 className="btn btn-primary"
-                disabled={busy || bc.stale_bytes <= 0}
+                disabled={busy || bc.stale_records <= 0}
                 onClick={() => setPending({ kind: "cache" })}
               >
                 Prune cache unused &gt; {days}d ({formatBytesLocal(bc.stale_bytes)})

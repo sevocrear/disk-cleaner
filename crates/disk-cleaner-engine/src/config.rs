@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -76,6 +77,8 @@ pub struct Config {
     /// GUI: move to trash instead of permanent delete
     #[serde(default = "default_true")]
     pub gui_use_trash: bool,
+    #[serde(skip)]
+    pub exclude_trash_from_scan: bool,
 }
 
 fn default_docker_days() -> u32 {
@@ -149,6 +152,7 @@ impl Default for Config {
             docker_timeout_sec: default_docker_timeout(),
             include_pkg_managers: false,
             gui_use_trash: true,
+            exclude_trash_from_scan: false,
         }
     }
 }
@@ -162,8 +166,11 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        Self::load_from(&Self::config_path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        if let Ok(text) = std::fs::read_to_string(path) {
             if let Ok(mut cfg) = toml::from_str::<Config>(&text) {
                 if cfg.home.as_os_str().is_empty() {
                     cfg.home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
@@ -175,13 +182,45 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        self.save_to(&Self::config_path())
+    }
+
+    fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
         let text = toml::to_string_pretty(self).map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
         })?;
-        std::fs::write(path, text)
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(text.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_survive_reloading_after_an_update() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("disk-cleaner/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "app_unused_days = 30\nnever_delete = ['*.co']\n").unwrap();
+
+        let mut config = Config::load_from(&path);
+        config.docker_unused_days = 21;
+        config.min_file_size = 987_654;
+        config.include_docker_volumes = true;
+        config.save_to(&path).unwrap();
+
+        let saved = Config::load_from(&path);
+        assert_eq!(saved.app_unused_days, 30);
+        assert_eq!(saved.never_delete, ["*.co"]);
+        assert_eq!(saved.docker_unused_days, 21);
+        assert_eq!(saved.min_file_size, 987_654);
+        assert!(saved.include_docker_volumes);
     }
 }
